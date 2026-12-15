@@ -7,6 +7,7 @@ import sqlite3
 import time
 import traceback
 import uuid
+from urllib.parse import urlsplit
 from collections import Counter
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Set
@@ -587,8 +588,24 @@ full_graph = full_wf.compile()
 app = FastAPI(title="LangGraph Dual-Model Coding Gateway", lifespan=lifespan)
 
 
+def from_solver_page(request: Request) -> bool:
+    # Strata fetches relative health and metrics URLs from its root page.
+    # The browser never sends the #monitor fragment to the server.
+    try:
+        ref = urlsplit(request.headers.get("referer", ""))
+    except ValueError:
+        return False
+    return ref.path == "/" and (
+        ref.netloc == request.headers.get("host")
+        or request.headers.get("sec-fetch-site") == "same-origin"
+    )
+
+
+@app.get("/gateway/health")
 @app.get("/health")
-async def health():
+async def health(request: Request):
+    if request.url.path == "/health" and from_solver_page(request):
+        return await solver_ui(request, "health")
     status = {"status": "ok", "solver": SOLVER_BASE, "compactor": COMPACTOR_BASE}
     for name, url in (("solver_up", f"{SOLVER_BASE[:-3]}/health"), ("compactor_up", f"{COMPACTOR_BASE[:-3]}/health")):
         try:
@@ -599,8 +616,11 @@ async def health():
     return status
 
 
+@app.get("/gateway/metrics")
 @app.get("/metrics")
-def metrics():
+async def metrics(request: Request):
+    if request.url.path == "/metrics" and from_solver_page(request):
+        return await solver_ui(request, "metrics")
     avg_ttft = (METRICS["ttft_total_ms"] / METRICS["ttft_samples"]) if METRICS["ttft_samples"] else 0.0
     return {**METRICS, "avg_ttft_ms": round(avg_ttft, 1)}
 
@@ -846,7 +866,7 @@ async def chat_completions(request: Request):
 async def solver_ui(request: Request, path: str):
     # Serve the UI at / so root-relative assets work without rewriting HTML.
     # Don't expose arbitrary solver endpoints (e.g. /slots) through the tunnel.
-    if path not in {'', 'props', 'models'} and not path.endswith((
+    if path not in {'', 'props', 'models', 'mcp', 'api/expert-heat', 'health', 'metrics'} and not path.endswith((
         '.html', '.js', '.mjs', '.css', '.wasm', '.woff', '.woff2', '.ttf',
         '.png', '.jpg', '.webp', '.svg', '.ico', '.webmanifest', '.gif',
     )):
@@ -859,13 +879,18 @@ async def solver_ui(request: Request, path: str):
         path=httpx.URL(root + '/').path + path, query=request.scope['query_string'] or None
     )
     try:
-        upstream = await http_client.request(request.method, url, timeout=30.0)
+        headers = {}
+        if "authorization" in request.headers:
+            headers["authorization"] = request.headers["authorization"]
+        upstream = await http_client.request(request.method, url, headers=headers, timeout=30.0)
     except httpx.RequestError:
         return JSONResponse({'detail': 'Solver UI unavailable'}, status_code=502)
 
     # HTTPX decodes compressed bodies; let Starlette compute the new length.
     headers = {key: value for key, value in upstream.headers.items()
                if key in {'content-type', 'cache-control', 'content-security-policy'}}
+    if path in {"metrics", "health"}:
+        headers["cache-control"] = "private, no-store"
     location = upstream.headers.get('location')
     if location:
         target = url.join(location)

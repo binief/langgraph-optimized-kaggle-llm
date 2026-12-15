@@ -15,7 +15,8 @@ Run **`Qwen3.8-27B`** on Kaggle (`GPU T4 x2`) using prebuilt **`llama.cpp`** (`l
 Application code is kept in the repository's `scripts/` directory rather than embedded in notebook cells:
 
 - `scripts/langgraph_vscode_gateway.py` — recommended VS Code-agent gateway.
-  Open `/` on the gateway port to see the solver’s built-in web UI (if enabled). The gateway serves the solver root, common static assets, `/props` and `/models`. `/v1/chat/completions` still runs through LangGraph. UIs requiring other native endpoints may have limited functionality.
+  Open `/` on the gateway port to see the solver’s built-in web UI (if enabled). The gateway serves the solver root, common static assets, `/props`, `/models`, and the read-only (GET/HEAD) monitor routes `/mcp` and `/api/expert-heat`. `/v1/chat/completions` still runs through LangGraph. UIs requiring other native endpoints may have limited functionality.
+  For Strata, open `/#monitor`. Requests for `/health` and `/metrics` with the gateway root as Referer go to the solver; direct calls still return gateway data. `/gateway/health` and `/gateway/metrics` always return gateway data. Keep the gateway private or require authentication: solver metrics can include request history.
 - `scripts/langgraph_gateway.py` and `scripts/mock_api.py` — multi-step LangGraph demo.
 - `scripts/ligguf_server.py` — LiGGUF OpenAI-compatible API server.
 
