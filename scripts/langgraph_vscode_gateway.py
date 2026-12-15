@@ -17,7 +17,7 @@ from message_normalization import keep_latest_user_in_tail, merge_system_message
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from langgraph.graph import END, START, StateGraph
 
 SOLVER_BASE = os.environ.get("SOLVER_BASE", "http://127.0.0.1:8000/v1")
@@ -840,3 +840,35 @@ async def chat_completions(request: Request):
     except Exception as e:
         print("[Gateway error]", traceback.format_exc(), flush=True)
         return JSONResponse(status_code=500, content={"error": {"message": str(e)}})
+
+# Keep this fallback last: the UI's OpenAI calls must still use LangGraph.
+@app.api_route('/{path:path}', methods=['GET', 'HEAD'], include_in_schema=False)
+async def solver_ui(request: Request, path: str):
+    # Serve the UI at / so root-relative assets work without rewriting HTML.
+    # Don't expose arbitrary solver endpoints (e.g. /slots) through the tunnel.
+    if path not in {'', 'props', 'models'} and not path.endswith((
+        '.html', '.js', '.mjs', '.css', '.wasm', '.woff', '.woff2', '.ttf',
+        '.png', '.jpg', '.webp', '.svg', '.ico', '.webmanifest', '.gif',
+    )):
+        return JSONResponse({'detail': 'Not Found'}, status_code=404)
+    if '..' in path.split('/') or '\\' in path:
+        return JSONResponse({'detail': 'Not Found'}, status_code=404)
+
+    root = SOLVER_BASE.rstrip('/').removesuffix('/v1')
+    url = httpx.URL(root + '/').copy_with(
+        path=httpx.URL(root + '/').path + path, query=request.scope['query_string'] or None
+    )
+    try:
+        upstream = await http_client.request(request.method, url, timeout=30.0)
+    except httpx.RequestError:
+        return JSONResponse({'detail': 'Solver UI unavailable'}, status_code=502)
+
+    # HTTPX decodes compressed bodies; let Starlette compute the new length.
+    headers = {key: value for key, value in upstream.headers.items()
+               if key in {'content-type', 'cache-control', 'content-security-policy'}}
+    location = upstream.headers.get('location')
+    if location:
+        target = url.join(location)
+        if (target.scheme, target.netloc) == (url.scheme, url.netloc):
+            headers['location'] = '/' + target.raw_path.decode('ascii').lstrip('/')
+    return Response(upstream.content, status_code=upstream.status_code, headers=headers)
