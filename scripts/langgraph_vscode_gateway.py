@@ -7,7 +7,6 @@ import sqlite3
 import time
 import traceback
 import uuid
-from urllib.parse import urlsplit
 from collections import Counter
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Set
@@ -588,24 +587,8 @@ full_graph = full_wf.compile()
 app = FastAPI(title="LangGraph Dual-Model Coding Gateway", lifespan=lifespan)
 
 
-def from_solver_page(request: Request) -> bool:
-    # Strata fetches relative health and metrics URLs from its root page.
-    # The browser never sends the #monitor fragment to the server.
-    try:
-        ref = urlsplit(request.headers.get("referer", ""))
-    except ValueError:
-        return False
-    return ref.path == "/" and (
-        ref.netloc == request.headers.get("host")
-        or request.headers.get("sec-fetch-site") == "same-origin"
-    )
-
-
 @app.get("/gateway/health")
-@app.get("/health")
-async def health(request: Request):
-    if request.url.path == "/health" and from_solver_page(request):
-        return await solver_ui(request, "health")
+async def health():
     status = {"status": "ok", "solver": SOLVER_BASE, "compactor": COMPACTOR_BASE}
     for name, url in (("solver_up", f"{SOLVER_BASE[:-3]}/health"), ("compactor_up", f"{COMPACTOR_BASE[:-3]}/health")):
         try:
@@ -617,10 +600,7 @@ async def health(request: Request):
 
 
 @app.get("/gateway/metrics")
-@app.get("/metrics")
-async def metrics(request: Request):
-    if request.url.path == "/metrics" and from_solver_page(request):
-        return await solver_ui(request, "metrics")
+async def metrics():
     avg_ttft = (METRICS["ttft_total_ms"] / METRICS["ttft_samples"]) if METRICS["ttft_samples"] else 0.0
     return {**METRICS, "avg_ttft_ms": round(avg_ttft, 1)}
 
