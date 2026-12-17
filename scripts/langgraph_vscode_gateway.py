@@ -76,6 +76,7 @@ METRICS: Dict[str, Any] = {
     "errors_detected": 0,
     "stuck_loops_broken": 0,
     "thinking_loops_aborted": 0,
+    "guard_hints_inserted": 0,
     "ttft_samples": 0,
     "ttft_total_ms": 0.0,
 }
@@ -479,9 +480,25 @@ def analyze_and_route_node(state: GatewayState) -> dict:
             "WARNING: You repeated the exact same tool call twice. Do NOT repeat it again—inspect different lines, check paths, or change strategy."
         )
 
-    if hints:
-        insert_at = 1 if msgs and msgs[0].get("role") == "system" else 0
-        msgs.insert(insert_at, {"role": "system", "content": "[LangGraph Guard] " + " ".join(hints)})
+    if hints and msgs:
+        # Append the guard to the LAST message instead of injecting a system
+        # message at the front. merge_system_messages folds any front system
+        # hint into the leading system message, which changes token 0 and
+        # invalidates the solver's entire KV prefix cache whenever the hint
+        # flips on/off between turns. The last message is reprocessed anyway,
+        # so appending there keeps prompt-prefix reuse intact.
+        hint_text = "[LangGraph Guard] " + " ".join(hints)
+        last = msgs[-1]
+        last_content = last.get("content")
+        if last_content is None:
+            last["content"] = hint_text
+        elif isinstance(last_content, str):
+            last["content"] = last_content + "\n\n" + hint_text
+        elif isinstance(last_content, list):
+            last_content.append({"type": "text", "text": "\n\n" + hint_text})
+        else:
+            last["content"] = json.dumps(last_content) + "\n\n" + hint_text
+        METRICS["guard_hints_inserted"] += 1
     payload["messages"] = merge_system_messages(msgs)
 
     kwargs = dict(payload.get("chat_template_kwargs") or {})
@@ -630,6 +647,25 @@ async def chat_completions(request: Request):
     METRICS["requests_total"] += 1
     raw_body = await request.json()
     body = normalize_payload(raw_body)
+
+    # Prefix-reuse diagnostics: hash the first message of the raw (client)
+    # and final (post-gateway) payloads. Stable raw_sys + changing final_sys
+    # means the gateway is mutating the prompt head; changing raw_sys means
+    # the client rebuilds its system prompt each turn.
+    def _head_hash(msgs: List[Dict[str, Any]]) -> str:
+        if not msgs:
+            return "-"
+        c = msgs[0].get("content")
+        if not isinstance(c, str):
+            c = json.dumps(c, ensure_ascii=False) if c is not None else ""
+        return hashlib.sha256(c.encode("utf-8")).hexdigest()[:12]
+
+    print(
+        f"[Prefix] raw_sys={_head_hash(raw_body.get('messages') or [])} "
+        f"final_sys={_head_hash(body.get('messages') or [])} "
+        f"n_msgs={len(body.get('messages') or [])}",
+        flush=True,
+    )
     if not any(m.get("role") == "user" for m in body.get("messages", [])):
         return JSONResponse(
             status_code=400,
