@@ -55,6 +55,12 @@ MAX_THINK_CHARS = int(os.environ.get("MAX_THINK_CHARS", "12000"))
 DYNAMIC_SAMPLING = os.environ.get("DYNAMIC_SAMPLING", "1") == "1"
 CACHE_DB_PATH = os.environ.get("CACHE_DB_PATH", "/tmp/compaction_cache.db")
 
+# Upstream (solver/compactor) timeouts. Defaults: read & pool wait = 1 hour so
+# long solver generations and queueing behind the single-slot solver (-np 1)
+# don't kill VS Code agent requests mid-flight. Override via env as needed.
+UPSTREAM_READ_TIMEOUT = float(os.environ.get("GATEWAY_READ_TIMEOUT", "3600"))
+UPSTREAM_POOL_TIMEOUT = float(os.environ.get("GATEWAY_POOL_TIMEOUT", "3600"))
+
 http_client: Optional[httpx.AsyncClient] = None
 bg_precompact_inflight: Set[str] = set()
 bg_tasks: Set[asyncio.Task] = set()
@@ -79,7 +85,12 @@ METRICS: Dict[str, Any] = {
 async def lifespan(app: FastAPI):
     global http_client
     http_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=30.0),
+        timeout=httpx.Timeout(
+            connect=10.0,
+            read=UPSTREAM_READ_TIMEOUT,
+            write=60.0,
+            pool=UPSTREAM_POOL_TIMEOUT,
+        ),
         limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
     )
     yield
