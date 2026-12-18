@@ -53,6 +53,16 @@ print(
 )
 MAX_THINK_CHARS = int(os.environ.get("MAX_THINK_CHARS", "12000"))
 DYNAMIC_SAMPLING = os.environ.get("DYNAMIC_SAMPLING", "1") == "1"
+# Per-request enable_thinking decision:
+#   dynamic (default) - ON after user/error/stuck turns, OFF otherwise
+#   on / off          - pinned. Some Qwen chat templates bake /no_think or
+#                       reasoning-preserve text into the rendered PROMPT when
+#                       this kwarg flips, which changes the prompt head and
+#                       zeroes llama-server KV prefix reuse. Pin it to keep
+#                       the prompt head byte-stable across requests.
+THINKING_MODE = os.environ.get("THINKING_MODE", "dynamic").strip().lower()
+if THINKING_MODE not in ("dynamic", "on", "off"):
+    raise ValueError("THINKING_MODE must be 'dynamic', 'on', or 'off'")
 CACHE_DB_PATH = os.environ.get("CACHE_DB_PATH", "/tmp/compaction_cache.db")
 
 # Upstream (solver/compactor) timeouts. Defaults: read & pool wait = 1 hour so
@@ -468,7 +478,12 @@ def analyze_and_route_node(state: GatewayState) -> dict:
     if is_stuck:
         METRICS["stuck_loops_broken"] += 1
 
-    enable_thinking = (last_role == "user") or has_error or is_stuck
+    if THINKING_MODE == "on":
+        enable_thinking = True
+    elif THINKING_MODE == "off":
+        enable_thinking = False
+    else:
+        enable_thinking = (last_role == "user") or has_error or is_stuck
 
     hints = []
     if has_error:
@@ -648,21 +663,31 @@ async def chat_completions(request: Request):
     raw_body = await request.json()
     body = normalize_payload(raw_body)
 
-    # Prefix-reuse diagnostics: hash the first message of the raw (client)
-    # and final (post-gateway) payloads. Stable raw_sys + changing final_sys
-    # means the gateway is mutating the prompt head; changing raw_sys means
-    # the client rebuilds its system prompt each turn.
-    def _head_hash(msgs: List[Dict[str, Any]]) -> str:
-        if not msgs:
+    # Prefix-reuse diagnostics: fingerprint the first 3 messages (role+content)
+    # of the raw (client) and final (post-gateway) payloads. Changing
+    # raw_head3 = the client edited early history/system; changing final_head3
+    # with stable raw_head3 = the gateway mutated the head. The applied
+    # enable_thinking value is printed as think= in the following [LangGraph]
+    # line: Qwen templates may bake it into the prompt head (/no_think), so a
+    # think flip can zero reuse even when both fingerprints are stable.
+    def _head_fingerprint(msgs: List[Dict[str, Any]]) -> str:
+        head = []
+        for m in (msgs or [])[:3]:
+            c = m.get("content")
+            if not isinstance(c, str):
+                c = json.dumps(c, ensure_ascii=False, default=str) if c is not None else ""
+            head.append({"role": m.get("role"), "content": c})
+        if not head:
             return "-"
-        c = msgs[0].get("content")
-        if not isinstance(c, str):
-            c = json.dumps(c, ensure_ascii=False) if c is not None else ""
-        return hashlib.sha256(c.encode("utf-8")).hexdigest()[:12]
+        blob = json.dumps(head, ensure_ascii=False, sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
 
+    raw_msgs = raw_body.get("messages") or []
+    raw_kw = (raw_body.get("chat_template_kwargs") or {}).get("enable_thinking")
     print(
-        f"[Prefix] raw_sys={_head_hash(raw_body.get('messages') or [])} "
-        f"final_sys={_head_hash(body.get('messages') or [])} "
+        f"[Prefix] raw_head3={_head_fingerprint(raw_msgs)} "
+        f"final_head3={_head_fingerprint(body.get('messages') or [])} "
+        f"think_kw={'-' if raw_kw is None else int(bool(raw_kw))} "
         f"n_msgs={len(body.get('messages') or [])}",
         flush=True,
     )
