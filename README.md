@@ -6,7 +6,7 @@ Run **`Qwen3.8-27B`** on Kaggle (`GPU T4 x2`) using prebuilt **`llama.cpp`** (`l
 - **`qwen38_27b_vscode_gateway.ipynb`** *(Recommended / latest)* — Dual-model VS Code coding gateway:
   - **Solver (`:8000` on GPU):** `Qwen3.8-27B-UD-IQ4_XS` (`32K` context, `-np 1`, quantized KV cache, Flash Attention, Jinja).
   - **Compactor / Router (`:8001` on GPU 1 or CPU):** `Qwen3-1.7B-Q8_0` (`8K` context).
-  - **LangGraph Gateway (`:8080`):** tool-output pruning, context-scaled async compaction with SQLite summary caching and latest-user retention, a file/error ledger, Qwen-compatible system-message normalization, loop detection, lightweight request offloading, SSE keepalives, and `/gateway/metrics`.
+  - **LangGraph Gateway (`:8080`):** transparent provider forwarding by default, with threshold-gated tool pruning/compaction, SQLite summary caching, latest-user retention, response relay, and `/gateway/metrics`. Compatibility modes retain normalization, routing, offloading, and loop guards.
 - **`qwen38_27b_langgraph_demo.ipynb`** — Multi-step LangGraph tool-calling demo with mock REST APIs.
 - **`qwen38_27b_openai_server.ipynb`** — Minimal prebuilt `llama.cpp` server for `Qwen3.8-27B` with Cloudflare Tunnel.
 - **`ligguf_openai_server.ipynb`** — Lightweight CPU-only LiGGUF server for smaller LLaMA/Qwen3 GGUF models.
@@ -32,27 +32,34 @@ The notebooks that use these scripts clone this repository into `/kaggle/working
    - **Model ID:** `qwen3.8-27b`
    - **API Key:** `not-needed`
 
-## Prompt-cache preservation
+## Transparent prompt forwarding and context management
 
-The gateway defaults to `PROMPT_CACHE_MODE=legacy`, retaining tool pruning,
-compaction, system-message normalization, and dynamic thinking behavior. Provider
-support cannot be inferred from the server URL or `--jinja` flag.
+The gateway defaults to `PROMPT_CACHE_MODE=transparent`. On this path it forwards
+the agent's original JSON body and end-to-end headers to the solver, including
+arbitrary request fields, `chat_template_kwargs`, sampling values, metadata, and
+`prompt_cache_key`. If no context mutation is needed, the original body bytes are
+forwarded unchanged. Hop-by-hop headers and recalculated transport headers such
+as `Host` and `Content-Length` are handled by the HTTP client.
 
-After confirming identical-prompt reuse (the A2 result) with a direct solver
-A/B test (`python scripts/prefix_cache_test.py --base http://127.0.0.1:8000`),
-set
-`PROMPT_CACHE_MODE=stable` in the gateway environment. In the notebook, set
-`PROMPT_CACHE_SUPPORTED = True` and choose `GATEWAY_THINKING_MODE` (`on` or
-`off`). Stable mode:
+LangGraph performs context management only when required:
 
-- passes client message roles/content through without gateway normalization;
-- disables gateway tool pruning, compaction, and guard-text mutation;
-- pins `enable_thinking` (default `off` in stable mode) and suppresses thinking
-  retries that would change the prompt; and
-- emits post-graph `graph_prompt`/`graph_head3` fingerprints for comparison.
+- tool pruning waits until the soft context threshold;
+- compaction waits until the hard context threshold; and
+- compaction preserves the original leading system messages and places the
+  summary after them instead of merging it into the stable system block. Set
+  `PROMPT_CACHE_PREFIX_MESSAGES=N` to preserve at least the first N messages
+  as well as the complete leading system block (the default `0` preserves only
+  that system block).
 
-The client must send provider-compatible, stable messages in this mode. For a
-provider that explicitly supports OpenAI-compatible `prompt_cache_key`, also set
-`PROMPT_CACHE_KEY_FORWARD=1` (notebook: `PROMPT_CACHE_KEY_SUPPORTED = True`).
-Otherwise the key is stripped as before. Use legacy mode when context management
-is needed and prefix reuse is not available.
+The transparent path does not offload requests, rewrite model/sampling/thinking
+fields, inject guard text, repair responses, or retry generation. Post-graph
+`graph_prompt` and `graph_head3` fingerprints are available for diagnostics.
+
+No `PROMPT_CACHE_MODE`, `THINKING_MODE`, or `PROMPT_CACHE_KEY_FORWARD` setting is
+required for transparent forwarding. `stable` and `legacy` remain compatibility
+modes; their thinking and cache-key flags apply only to those modes. Provider
+cache support still must be verified with a direct solver A/B test such as
+`python scripts/prefix_cache_test.py --base http://127.0.0.1:8000`; a gateway
+mode cannot create provider-side caching that is unavailable. Keep agent-supplied
+values fixed during cache comparisons; transparent mode forwards any intentional
+thinking change rather than hiding it.

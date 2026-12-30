@@ -9,7 +9,7 @@ import traceback
 import uuid
 from collections import Counter
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from typing_extensions import TypedDict
 
 from compaction_watermarks import calculate_watermark_chars
@@ -46,6 +46,11 @@ HIGH_WATERMARK_CHARS = int(os.environ.get("HIGH_WATERMARK_CHARS", _DEFAULT_WATER
 LOW_WATERMARK_CHARS = int(os.environ.get("LOW_WATERMARK_CHARS", _DEFAULT_WATERMARKS["low"]))
 if not 0 < LOW_WATERMARK_CHARS < SOFT_WATERMARK_CHARS < HIGH_WATERMARK_CHARS:
     raise ValueError("Watermark character limits must satisfy 0 < low < soft < high")
+# Optional transparent-compaction prefix: preserve at least the first N messages,
+# in addition to the complete leading system block. Zero preserves only that block.
+PROMPT_CACHE_PREFIX_MESSAGES = int(os.environ.get("PROMPT_CACHE_PREFIX_MESSAGES", "0"))
+if PROMPT_CACHE_PREFIX_MESSAGES < 0:
+    raise ValueError("PROMPT_CACHE_PREFIX_MESSAGES must be non-negative")
 print(
     f"[LangGraph] context={SOLVER_CONTEXT_TOKENS} tokens; "
     f"compaction chars: soft={SOFT_WATERMARK_CHARS}, "
@@ -54,19 +59,19 @@ print(
 )
 MAX_THINK_CHARS = int(os.environ.get("MAX_THINK_CHARS", "12000"))
 DYNAMIC_SAMPLING = os.environ.get("DYNAMIC_SAMPLING", "1") == "1"
-# Provider support cannot be inferred from a URL.  Stable mode is an explicit
-# operator opt-in after the provider A/B test confirms prefix reuse.  Legacy
-# mode retains the existing pruning/compaction and dynamic routing behavior.
+# Transparent mode is the default: forward the agent's request fields and
+# end-to-end headers, changing context only when pruning/compaction is required.
+# Stable and legacy modes remain available as explicit compatibility options.
 CACHE_POLICY = PromptCachePolicy.from_env()
 PROMPT_CACHE_MODE = CACHE_POLICY.mode
 PROMPT_CACHE_PRESERVE = CACHE_POLICY.preserve_prompts
+TRANSPARENT_MODE = CACHE_POLICY.transparent
 FORWARD_PROMPT_CACHE_KEY = CACHE_POLICY.forward_prompt_cache_key
-# In stable mode the policy resolves dynamic thinking to a fixed value (off by
-# default); on/off can also be selected explicitly for either mode.
 THINKING_MODE = CACHE_POLICY.thinking_mode
 print(
     f"[PromptCache] mode={PROMPT_CACHE_MODE} preserve_prompts={PROMPT_CACHE_PRESERVE} "
-    f"thinking={THINKING_MODE} forward_prompt_cache_key={FORWARD_PROMPT_CACHE_KEY}",
+    f"thinking={'agent' if TRANSPARENT_MODE else THINKING_MODE} "
+    f"forward_prompt_cache_key={FORWARD_PROMPT_CACHE_KEY}",
     flush=True,
 )
 CACHE_DB_PATH = os.environ.get("CACHE_DB_PATH", "/tmp/compaction_cache.db")
@@ -144,6 +149,36 @@ def put_cached_summary(key_hash: str, summary: str):
 
 
 init_db()
+
+
+# Hop-by-hop headers are transport metadata, not agent/provider values.  Host
+# and Content-Length are recalculated for the upstream request; all other
+# end-to-end headers, including authorization and custom headers, are forwarded.
+_HOP_BY_HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade",
+}
+_REQUEST_HEADER_SKIP = _HOP_BY_HOP_HEADERS | {"host", "content-length"}
+_RESPONSE_HEADER_SKIP = _HOP_BY_HOP_HEADERS | {"content-length", "content-encoding"}
+
+
+def _request_headers_for_upstream(request: Request) -> List[Tuple[str, str]]:
+    headers = []
+    for raw_key, raw_value in request.headers.raw:
+        key = raw_key.decode("latin-1").lower()
+        if key not in _REQUEST_HEADER_SKIP:
+            headers.append((key, raw_value.decode("latin-1")))
+    return headers
+
+
+def _response_headers_for_client(headers: httpx.Headers) -> Dict[str, str]:
+    # HTTPX decodes response bodies, so stale content length/encoding headers
+    # must not be forwarded.  Other end-to-end response headers are preserved.
+    return {
+        raw_key.decode("latin-1").lower(): raw_value.decode("latin-1")
+        for raw_key, raw_value in headers.raw
+        if raw_key.decode("latin-1").lower() not in _RESPONSE_HEADER_SKIP
+    }
 
 
 # ==============================================================================
@@ -258,6 +293,11 @@ def normalize_content(c: Any) -> Any:
 
 def normalize_payload(body: Dict[str, Any]) -> Dict[str, Any]:
     p = dict(body)
+    if TRANSPARENT_MODE:
+        # Do not drop, rename, normalize, or add request fields on the
+        # transparent path.  The original body bytes are forwarded when no
+        # context mutation is necessary.
+        return p
     msgs = []
     for m in p.get("messages", []):
         m2 = dict(m)
@@ -354,18 +394,47 @@ class GatewayState(TypedDict):
     response_json: Optional[Dict[str, Any]]
 
 
+def _leading_system_count(messages: List[Dict[str, Any]], limit: Optional[int] = 2) -> int:
+    count = 0
+    for message in messages:
+        if message.get("role") == "system" and (limit is None or count < limit):
+            count += 1
+        else:
+            break
+    return count
+
+
 # Node 1: Smart Tool-Output Pruning (zero LLM cost, keeps recent 4 turns untouched)
 def prune_tool_outputs_node(state: GatewayState) -> dict:
     payload = dict(state["payload"])
     if PROMPT_CACHE_PRESERVE:
         return {"payload": payload, "pruned_count": 0}
-    msgs = [dict(m) for m in payload.get("messages", [])]
-    if len(msgs) <= 6:
+    raw_msgs = payload.get("messages", [])
+    if TRANSPARENT_MODE and (
+        not isinstance(raw_msgs, list) or any(not isinstance(m, dict) for m in raw_msgs)
+    ):
+        # Let the provider validate its own payload; transparent mode must not
+        # turn a gateway parsing assumption into a provider-bound mutation.
+        return {"payload": payload, "pruned_count": 0}
+    msgs = [dict(m) for m in raw_msgs]
+    if TRANSPARENT_MODE:
+        # Pruning is context management, not a normalization step.  Wait until
+        # the soft context threshold before changing any tool output.
+        if approx_chars(msgs) <= SOFT_WATERMARK_CHARS:
+            return {"payload": payload, "pruned_count": 0}
+    elif len(msgs) <= 6:
         return {"payload": payload, "pruned_count": 0}
 
     pruned = 0
     cutoff = len(msgs) - 4
+    head_messages = (
+        PROMPT_CACHE_PREFIX_MESSAGES if TRANSPARENT_MODE
+        else _leading_system_count(msgs)
+    )
+    head_messages = min(head_messages, cutoff)
     for i in range(cutoff):
+        if i < head_messages:
+            continue
         m = msgs[i]
         if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 1800:
             lines = m["content"].splitlines()
@@ -421,21 +490,47 @@ def split_head_older_tail(msgs: List[Dict[str, Any]]):
 async def compact_context_node(state: GatewayState) -> dict:
     payload = dict(state["payload"])
     if PROMPT_CACHE_PRESERVE:
-        # Compacting older messages into a leading system summary changes the
-        # rendered prefix.  Stable mode leaves context management to the client.
+        # Compatibility stable mode leaves context management to the client.
         return {"payload": payload, "compacted": False, "precompact_started": False}
-    msgs = [dict(m) for m in payload.get("messages", [])]
+    raw_msgs = payload.get("messages", [])
+    if TRANSPARENT_MODE and (
+        not isinstance(raw_msgs, list) or any(not isinstance(m, dict) for m in raw_msgs)
+    ):
+        return {"payload": payload, "compacted": False, "precompact_started": False}
+    msgs = [dict(m) for m in raw_msgs]
     total = approx_chars(msgs)
 
-    if total <= SOFT_WATERMARK_CHARS or len(msgs) <= 6:
+    if TRANSPARENT_MODE:
+        # Transparent mode changes content only when the hard context limit
+        # requires compaction.  Pruning has already had a chance at the soft
+        # threshold; do not generate a summary just to pre-warm a cache.
+        if total <= HIGH_WATERMARK_CHARS:
+            return {"payload": payload, "compacted": False, "precompact_started": False}
+    elif total <= SOFT_WATERMARK_CHARS or len(msgs) <= 6:
         return {"payload": payload, "compacted": False, "precompact_started": False}
 
     head, older, kept_tail = split_head_older_tail(msgs)
-    if not older:
+    if TRANSPARENT_MODE:
+        # Preserve the complete leading system block.  The optional prefix
+        # extends that protection to earlier user/tool context when requested.
+        # Repartition the original messages so no preserved message is also
+        # included in the compaction transcript or live tail.
+        split_idx = len(msgs) - len(kept_tail)
+        head_count = max(
+            _leading_system_count(msgs, limit=None),
+            PROMPT_CACHE_PREFIX_MESSAGES,
+        )
+        head_count = min(head_count, split_idx)
+        if head_count >= split_idx:
+            return {"payload": payload, "compacted": False, "precompact_started": False}
+        head = msgs[:head_count]
+        older = msgs[head_count:split_idx]
+    if not older or (TRANSPARENT_MODE and not kept_tail):
         return {"payload": payload, "compacted": False, "precompact_started": False}
 
-    # Soft watermark: pre-warm SQLite cache in the background without altering current prompt prefix
-    if total <= HIGH_WATERMARK_CHARS:
+    # Soft watermark in compatibility modes: pre-warm SQLite cache in the
+    # background without altering the current prompt prefix.
+    if not TRANSPARENT_MODE and total <= HIGH_WATERMARK_CHARS:
         transcript = serialize_for_compactor(older)
         key_hash = hashlib.sha256(transcript.encode("utf-8")).hexdigest()
         if not get_cached_summary(key_hash) and key_hash not in bg_precompact_inflight:
@@ -453,7 +548,7 @@ async def compact_context_node(state: GatewayState) -> dict:
             t.add_done_callback(bg_tasks.discard)
         return {"payload": payload, "compacted": False, "precompact_started": True}
 
-    # Hard watermark: apply ledger + cached (or freshly generated) summary
+    # Hard watermark: apply ledger + cached (or freshly generated) summary.
     ledger = build_file_error_ledger(older)
     summary = await summarize_with_compactor(older)
     METRICS["compactions_applied"] += 1
@@ -463,14 +558,32 @@ async def compact_context_node(state: GatewayState) -> dict:
         content_blocks.append(f"## Deterministic File & Error Ledger\n{ledger}")
     content_blocks.append(f"## Summary\n{summary}")
 
-    summary_msg = {"role": "system", "content": "\n\n".join(content_blocks)}
-    payload["messages"] = merge_system_messages(head + [summary_msg] + kept_tail)
+    if TRANSPARENT_MODE:
+        # Preserve the original leading system messages byte-for-byte.  Put the
+        # summary after them in a non-system message instead of merging it into
+        # the stable system block or reordering any other agent messages.
+        summary_msg = {"role": "user", "content": "\n\n".join(content_blocks)}
+        payload["messages"] = [*head, summary_msg, *kept_tail]
+    else:
+        summary_msg = {"role": "system", "content": "\n\n".join(content_blocks)}
+        payload["messages"] = merge_system_messages(head + [summary_msg] + kept_tail)
     return {"payload": payload, "compacted": True, "precompact_started": False}
 
 
 # Node 3: Error Detection, Stuck-Loop Breaker, Dynamic Sampling & Thinking Router
 def analyze_and_route_node(state: GatewayState) -> dict:
     payload = dict(state["payload"])
+    if TRANSPARENT_MODE:
+        # Routing, guard injection, sampling, and thinking changes are not
+        # transparent.  The transparent path uses only pruning/compaction.
+        raw_kwargs = payload.get("chat_template_kwargs")
+        kwargs = raw_kwargs if isinstance(raw_kwargs, dict) else {}
+        return {
+            "payload": payload,
+            "has_error": False,
+            "is_stuck_loop": False,
+            "enable_thinking": bool(kwargs.get("enable_thinking", True)),
+        }
     msgs = list(payload.get("messages", []))
 
     last_msg = msgs[-1] if msgs else {}
@@ -685,8 +798,15 @@ def list_models():
 async def chat_completions(request: Request):
     t_req = time.monotonic()
     METRICS["requests_total"] += 1
-    raw_body = await request.json()
+    raw_body_bytes = await request.body()
+    try:
+        raw_body = json.loads(raw_body_bytes)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return JSONResponse(status_code=400, content={"error": {"message": f"Invalid JSON body: {exc}"}})
+    if not isinstance(raw_body, dict):
+        return JSONResponse(status_code=400, content={"error": {"message": "JSON body must be an object"}})
     body = normalize_payload(raw_body)
+    upstream_headers = _request_headers_for_upstream(request)
 
     # Prefix-reuse diagnostics: raw_head3 is the client payload and
     # final_head3 is the normalized pre-graph payload. The graph_prompt and
@@ -695,8 +815,13 @@ async def chat_completions(request: Request):
     # into the rendered prompt head (/no_think), so a think flip can zero reuse
     # even when both message fingerprints are stable.
     def _head_fingerprint(msgs: List[Dict[str, Any]]) -> str:
+        if not isinstance(msgs, list):
+            return "-"
         head = []
-        for m in (msgs or [])[:3]:
+        for m in msgs[:3]:
+            if not isinstance(m, dict):
+                head.append({"role": None, "content": json.dumps(m, ensure_ascii=False, default=str)})
+                continue
             c = m.get("content")
             if not isinstance(c, str):
                 c = json.dumps(c, ensure_ascii=False, default=str) if c is not None else ""
@@ -720,23 +845,27 @@ async def chat_completions(request: Request):
     def _log_graph_prefix(state_out: GatewayState) -> None:
         payload = state_out["payload"]
         msgs = payload.get("messages") or []
+        n_msgs = len(msgs) if isinstance(msgs, list) else "-"
         print(
             f"[Prefix] graph_prompt={_prompt_fingerprint(payload)} "
             f"graph_head3={_head_fingerprint(msgs)} "
-            f"think={state_out['enable_thinking']} n_msgs={len(msgs)}",
+            f"think={state_out['enable_thinking']} n_msgs={n_msgs}",
             flush=True,
         )
 
     raw_msgs = raw_body.get("messages") or []
-    raw_kw = (raw_body.get("chat_template_kwargs") or {}).get("enable_thinking")
+    raw_kwargs = raw_body.get("chat_template_kwargs")
+    raw_kw = raw_kwargs.get("enable_thinking") if isinstance(raw_kwargs, dict) else None
+    body_msgs = body.get("messages") or []
+    n_msgs = len(body_msgs) if isinstance(body_msgs, list) else "-"
     print(
         f"[Prefix] raw_head3={_head_fingerprint(raw_msgs)} "
-        f"final_head3={_head_fingerprint(body.get('messages') or [])} "
+        f"final_head3={_head_fingerprint(body_msgs)} "
         f"think_kw={'-' if raw_kw is None else int(bool(raw_kw))} "
-        f"n_msgs={len(body.get('messages') or [])}",
+        f"n_msgs={n_msgs}",
         flush=True,
     )
-    if not any(m.get("role") == "user" for m in body.get("messages", [])):
+    if not TRANSPARENT_MODE and not any(m.get("role") == "user" for m in body.get("messages", [])):
         return JSONResponse(
             status_code=400,
             content={"error": {"message": "At least one user message is required."}},
@@ -744,7 +873,7 @@ async def chat_completions(request: Request):
     stream = bool(body.get("stream", False))
 
     # Fast-path offload lightweight title/commit/summary requests to :8001 so 27B slot stays free
-    if is_lightweight_request(body):
+    if not TRANSPARENT_MODE and is_lightweight_request(body):
         METRICS["lightweight_offloaded"] += 1
         off_payload = dict(body)
         off_payload["model"] = "qwen3-1.7b-compactor"
@@ -782,6 +911,58 @@ async def chat_completions(request: Request):
         "thinking_loop_retried": False,
         "response_json": None,
     }
+
+    if TRANSPARENT_MODE:
+        # Transparent proxy path: LangGraph is used only for required context
+        # management.  Do not offload, rewrite model/sampling/thinking fields,
+        # validate the agent's conversation, repair responses, or retry generation.
+        if stream:
+            METRICS["stream_requests"] += 1
+        state_out = await prep_graph.ainvoke(init_state)
+        _log_graph_prefix(state_out)
+        final_payload = state_out["payload"]
+        payload_changed = final_payload != raw_body
+        if payload_changed:
+            upstream_content = json.dumps(final_payload, ensure_ascii=False).encode("utf-8")
+        else:
+            # Preserve the original JSON bytes and every field when no context
+            # mutation was necessary.
+            upstream_content = raw_body_bytes
+        req_headers = list(upstream_headers)
+        if payload_changed and not any(key.lower() == "content-type" for key, _ in req_headers):
+            req_headers.append(("content-type", "application/json"))
+        url = f"{SOLVER_BASE}/chat/completions"
+        try:
+            req = http_client.build_request(
+                "POST", url, content=upstream_content, headers=req_headers
+            )
+            if stream:
+                upstream_resp = await http_client.send(req, stream=True)
+                response_headers = _response_headers_for_client(upstream_resp.headers)
+
+                async def _transparent_stream():
+                    try:
+                        async for chunk in upstream_resp.aiter_bytes():
+                            yield chunk
+                    finally:
+                        await upstream_resp.aclose()
+
+                return StreamingResponse(
+                    _transparent_stream(),
+                    status_code=upstream_resp.status_code,
+                    headers=response_headers,
+                )
+
+            upstream_resp = await http_client.send(req, stream=False)
+            response_content = await upstream_resp.aread()
+            await upstream_resp.aclose()
+            return Response(
+                content=response_content,
+                status_code=upstream_resp.status_code,
+                headers=_response_headers_for_client(upstream_resp.headers),
+            )
+        except httpx.RequestError as exc:
+            return JSONResponse(status_code=502, content={"error": {"message": str(exc)}})
 
     if stream:
         METRICS["stream_requests"] += 1
