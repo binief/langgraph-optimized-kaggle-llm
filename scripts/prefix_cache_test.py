@@ -16,15 +16,18 @@ Usage:
   python prefix_cache_test.py --base http://127.0.0.1:8080   # solver direct
   python prefix_cache_test.py --base ... --tokens 1500 --model qwen3.8-27b
 
-Against a stable-mode gateway, the gateway pins enable_thinking, so A3 verifies
-that pinning rather than intentionally testing a client-side kwarg flip.
+The default transparent gateway mode forwards the agent's enable_thinking value.
+Against a compatibility stable-mode gateway, the gateway pins it instead, so A3
+verifies that pinning rather than intentionally testing a client-side kwarg flip.
 
 Verdicts (also the exit code):
   0  all fast - prefix reuse is healthy; remaining prefill is new tokens only
   10 A2 slow  - server-side prefix cache is not working (llama-server side;
                 no gateway change can fix this - check server flags/logs)
-  11 A2 fast, A3 slow - enable_thinking flips mutate the rendered prompt;
-                use stable mode with THINKING_MODE=on (or off) to pin it
+  11 A2 fast, A3 slow - enable_thinking flips change the rendered prompt or
+                cache key; transparent mode forwards that agent choice. Use a
+                fixed value for cache comparisons, or compatibility stable mode
+                with THINKING_MODE=on (or off) to pin it intentionally
   12 A3 fast, B slow  - early prompt content changes between turns; diff the
                 gateway's post-graph [Prefix] graph_prompt/graph_head3 lines
                 across two real turns (client edit vs gateway mutation)
@@ -148,9 +151,10 @@ def main():
               "identical prompt in full. Check llama-server flags/logs; no gateway change can fix this.")
         sys.exit(10)
     if not oks.get("A3"):
-        print("\nVERDICT [exit 11]: enable_thinking flips mutate the rendered prompt (A3 full price, "
-              "A2 reused). Set PROMPT_CACHE_MODE=stable and THINKING_MODE=on (or off) to pin it "
-              "and restore KV reuse.")
+        print("\nVERDICT [exit 11]: enable_thinking flips change the rendered prompt or cache key "
+              "(A3 full price, A2 reused). Transparent mode forwards the agent's choice; use a fixed "
+              "value for cache comparisons, or compatibility stable mode with THINKING_MODE=on (or off) "
+              "to pin it intentionally.")
         sys.exit(11)
     if not oks.get("B"):
         print("\nVERDICT [exit 12]: append-only reuse broken while identical prompts reuse - early prompt "
