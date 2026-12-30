@@ -14,6 +14,7 @@ from typing_extensions import TypedDict
 
 from compaction_watermarks import calculate_watermark_chars
 from message_normalization import keep_latest_user_in_tail, merge_system_messages
+from prompt_cache_policy import PromptCachePolicy
 
 import httpx
 from fastapi import FastAPI, Request
@@ -53,16 +54,21 @@ print(
 )
 MAX_THINK_CHARS = int(os.environ.get("MAX_THINK_CHARS", "12000"))
 DYNAMIC_SAMPLING = os.environ.get("DYNAMIC_SAMPLING", "1") == "1"
-# Per-request enable_thinking decision:
-#   dynamic (default) - ON after user/error/stuck turns, OFF otherwise
-#   on / off          - pinned. Some Qwen chat templates bake /no_think or
-#                       reasoning-preserve text into the rendered PROMPT when
-#                       this kwarg flips, which changes the prompt head and
-#                       zeroes llama-server KV prefix reuse. Pin it to keep
-#                       the prompt head byte-stable across requests.
-THINKING_MODE = os.environ.get("THINKING_MODE", "dynamic").strip().lower()
-if THINKING_MODE not in ("dynamic", "on", "off"):
-    raise ValueError("THINKING_MODE must be 'dynamic', 'on', or 'off'")
+# Provider support cannot be inferred from a URL.  Stable mode is an explicit
+# operator opt-in after the provider A/B test confirms prefix reuse.  Legacy
+# mode retains the existing pruning/compaction and dynamic routing behavior.
+CACHE_POLICY = PromptCachePolicy.from_env()
+PROMPT_CACHE_MODE = CACHE_POLICY.mode
+PROMPT_CACHE_PRESERVE = CACHE_POLICY.preserve_prompts
+FORWARD_PROMPT_CACHE_KEY = CACHE_POLICY.forward_prompt_cache_key
+# In stable mode the policy resolves dynamic thinking to a fixed value (off by
+# default); on/off can also be selected explicitly for either mode.
+THINKING_MODE = CACHE_POLICY.thinking_mode
+print(
+    f"[PromptCache] mode={PROMPT_CACHE_MODE} preserve_prompts={PROMPT_CACHE_PRESERVE} "
+    f"thinking={THINKING_MODE} forward_prompt_cache_key={FORWARD_PROMPT_CACHE_KEY}",
+    flush=True,
+)
 CACHE_DB_PATH = os.environ.get("CACHE_DB_PATH", "/tmp/compaction_cache.db")
 
 # Upstream (solver/compactor) timeouts. Defaults: read & pool wait = 1 hour so
@@ -87,6 +93,7 @@ METRICS: Dict[str, Any] = {
     "stuck_loops_broken": 0,
     "thinking_loops_aborted": 0,
     "guard_hints_inserted": 0,
+    "guard_hints_skipped": 0,
     "ttft_samples": 0,
     "ttft_total_ms": 0.0,
 }
@@ -254,20 +261,25 @@ def normalize_payload(body: Dict[str, Any]) -> Dict[str, Any]:
     msgs = []
     for m in p.get("messages", []):
         m2 = dict(m)
-        if m2.get("role") == "developer":
+        # Stable mode is a byte-preserving pass-through for message content and
+        # roles.  The client must therefore send provider-compatible messages;
+        # the gateway must not silently rewrite the prefix it is trying to cache.
+        if not PROMPT_CACHE_PRESERVE and m2.get("role") == "developer":
             m2["role"] = "system"
-        if "content" in m2:
+        if not PROMPT_CACHE_PRESERVE and "content" in m2:
             m2["content"] = normalize_content(m2["content"])
         msgs.append(m2)
-    p["messages"] = merge_system_messages(msgs)
+    p["messages"] = msgs if PROMPT_CACHE_PRESERVE else merge_system_messages(msgs)
 
     if "max_completion_tokens" in p and "max_tokens" not in p:
         p["max_tokens"] = p.pop("max_completion_tokens")
     else:
         p.pop("max_completion_tokens", None)
 
-    for k in ("store", "metadata", "service_tier", "reasoning_effort", "prompt_cache_key"):
+    for k in ("store", "metadata", "service_tier", "reasoning_effort"):
         p.pop(k, None)
+    if not FORWARD_PROMPT_CACHE_KEY:
+        p.pop("prompt_cache_key", None)
 
     p.setdefault("presence_penalty", 0.4)
     p.setdefault("repeat_penalty", 1.05)
@@ -345,6 +357,8 @@ class GatewayState(TypedDict):
 # Node 1: Smart Tool-Output Pruning (zero LLM cost, keeps recent 4 turns untouched)
 def prune_tool_outputs_node(state: GatewayState) -> dict:
     payload = dict(state["payload"])
+    if PROMPT_CACHE_PRESERVE:
+        return {"payload": payload, "pruned_count": 0}
     msgs = [dict(m) for m in payload.get("messages", [])]
     if len(msgs) <= 6:
         return {"payload": payload, "pruned_count": 0}
@@ -406,6 +420,10 @@ def split_head_older_tail(msgs: List[Dict[str, Any]]):
 # Node 2: Soft Background Pre-Compaction (60%) + Hard Watermark Compaction (75%) + Ledger
 async def compact_context_node(state: GatewayState) -> dict:
     payload = dict(state["payload"])
+    if PROMPT_CACHE_PRESERVE:
+        # Compacting older messages into a leading system summary changes the
+        # rendered prefix.  Stable mode leaves context management to the client.
+        return {"payload": payload, "compacted": False, "precompact_started": False}
     msgs = [dict(m) for m in payload.get("messages", [])]
     total = approx_chars(msgs)
 
@@ -495,7 +513,9 @@ def analyze_and_route_node(state: GatewayState) -> dict:
             "WARNING: You repeated the exact same tool call twice. Do NOT repeat it again—inspect different lines, check paths, or change strategy."
         )
 
-    if hints and msgs:
+    if hints and msgs and PROMPT_CACHE_PRESERVE:
+        METRICS["guard_hints_skipped"] += 1
+    if hints and msgs and not PROMPT_CACHE_PRESERVE:
         # Append the guard to the LAST message instead of injecting a system
         # message at the front. merge_system_messages folds any front system
         # hint into the leading system message, which changes token 0 and
@@ -514,10 +534,10 @@ def analyze_and_route_node(state: GatewayState) -> dict:
         else:
             last["content"] = json.dumps(last_content) + "\n\n" + hint_text
         METRICS["guard_hints_inserted"] += 1
-    payload["messages"] = merge_system_messages(msgs)
+    payload["messages"] = msgs if PROMPT_CACHE_PRESERVE else merge_system_messages(msgs)
 
     kwargs = dict(payload.get("chat_template_kwargs") or {})
-    if "enable_thinking" not in kwargs:
+    if THINKING_MODE in ("on", "off") or "enable_thinking" not in kwargs:
         kwargs["enable_thinking"] = enable_thinking
     payload["chat_template_kwargs"] = kwargs
 
@@ -535,6 +555,11 @@ def analyze_and_route_node(state: GatewayState) -> dict:
         "is_stuck_loop": is_stuck,
         "enable_thinking": bool(kwargs["enable_thinking"]),
     }
+
+
+def thinking_loop_retry_allowed() -> bool:
+    """Only legacy dynamic mode may change the prompt on a thinking retry."""
+    return not PROMPT_CACHE_PRESERVE and THINKING_MODE == "dynamic"
 
 
 # Node 4 & 5: Non-streaming Solver Call & Tool-Call Repair
@@ -560,7 +585,7 @@ async def call_solver_node(state: GatewayState) -> dict:
     )
 
     retried = False
-    if (loop_reason or stuck_in_think) and payload.get("chat_template_kwargs", {}).get("enable_thinking", True):
+    if (loop_reason or stuck_in_think) and thinking_loop_retry_allowed() and payload.get("chat_template_kwargs", {}).get("enable_thinking", True):
         METRICS["thinking_loops_aborted"] += 1
         print(f"[LangGraph] Non-stream thinking loop ({loop_reason or 'length_exhausted'}), retrying directly...", flush=True)
         retry_payload = dict(payload)
@@ -663,13 +688,12 @@ async def chat_completions(request: Request):
     raw_body = await request.json()
     body = normalize_payload(raw_body)
 
-    # Prefix-reuse diagnostics: fingerprint the first 3 messages (role+content)
-    # of the raw (client) and final (post-gateway) payloads. Changing
-    # raw_head3 = the client edited early history/system; changing final_head3
-    # with stable raw_head3 = the gateway mutated the head. The applied
-    # enable_thinking value is printed as think= in the following [LangGraph]
-    # line: Qwen templates may bake it into the prompt head (/no_think), so a
-    # think flip can zero reuse even when both fingerprints are stable.
+    # Prefix-reuse diagnostics: raw_head3 is the client payload and
+    # final_head3 is the normalized pre-graph payload. The graph_prompt and
+    # graph_head3 lines emitted after the nodes fingerprint the actual upstream
+    # messages/tools/template kwargs. Qwen templates may bake enable_thinking
+    # into the rendered prompt head (/no_think), so a think flip can zero reuse
+    # even when both message fingerprints are stable.
     def _head_fingerprint(msgs: List[Dict[str, Any]]) -> str:
         head = []
         for m in (msgs or [])[:3]:
@@ -681,6 +705,27 @@ async def chat_completions(request: Request):
             return "-"
         blob = json.dumps(head, ensure_ascii=False, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
+
+    def _prompt_fingerprint(payload: Dict[str, Any]) -> str:
+        # Include tool definitions as well as messages and template kwargs:
+        # providers may include any of these in the rendered prompt/cache key.
+        prompt = {
+            key: payload.get(key)
+            for key in ("messages", "tools", "chat_template_kwargs")
+            if key in payload
+        }
+        blob = json.dumps(prompt, ensure_ascii=False, sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
+
+    def _log_graph_prefix(state_out: GatewayState) -> None:
+        payload = state_out["payload"]
+        msgs = payload.get("messages") or []
+        print(
+            f"[Prefix] graph_prompt={_prompt_fingerprint(payload)} "
+            f"graph_head3={_head_fingerprint(msgs)} "
+            f"think={state_out['enable_thinking']} n_msgs={len(msgs)}",
+            flush=True,
+        )
 
     raw_msgs = raw_body.get("messages") or []
     raw_kw = (raw_body.get("chat_template_kwargs") or {}).get("enable_thinking")
@@ -741,6 +786,7 @@ async def chat_completions(request: Request):
     if stream:
         METRICS["stream_requests"] += 1
         state_out = await prep_graph.ainvoke(init_state)
+        _log_graph_prefix(state_out)
         print(
             f"[LangGraph] msgs={len(state_out['payload'].get('messages', []))} "
             f"pruned={state_out['pruned_count']} precompact={state_out['precompact_started']} "
@@ -845,7 +891,10 @@ async def chat_completions(request: Request):
 
                 if loop_state["reason"]:
                     METRICS["thinking_loops_aborted"] += 1
-                    print(f"[LangGraph] Thinking loop aborted ({loop_state['reason']}); retrying with enable_thinking=False", flush=True)
+                    if thinking_loop_retry_allowed():
+                        print(f"[LangGraph] Thinking loop aborted ({loop_state['reason']}); retrying with enable_thinking=False", flush=True)
+                    else:
+                        print(f"[LangGraph] Thinking loop aborted ({loop_state['reason']}); automatic retry suppressed to preserve prompt caching", flush=True)
                     cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
                     if loop_state["saw_inline_think"] and not loop_state["closed_inline_think"]:
                         close_evt = {
@@ -861,7 +910,7 @@ async def chat_completions(request: Request):
                             "choices": [{"index": 0, "delta": {"reasoning_content": "\n[Thinking loop stopped — answering directly]\n"}, "finish_reason": None}],
                         }
                         yield f"data: {json.dumps(note_evt)}\n\n".encode("utf-8")
-                    retry_flag["triggered"] = True
+                    retry_flag["triggered"] = thinking_loop_retry_allowed()
                     return
 
             yield b": connected\n\n"
@@ -900,6 +949,7 @@ async def chat_completions(request: Request):
 
     try:
         state_out = await full_graph.ainvoke(init_state)
+        _log_graph_prefix(state_out)
         print(
             f"[LangGraph] msgs={len(state_out['payload'].get('messages', []))} "
             f"pruned={state_out['pruned_count']} precompact={state_out['precompact_started']} "

@@ -16,15 +16,18 @@ Usage:
   python prefix_cache_test.py --base http://127.0.0.1:8080   # solver direct
   python prefix_cache_test.py --base ... --tokens 1500 --model qwen3.8-27b
 
+Against a stable-mode gateway, the gateway pins enable_thinking, so A3 verifies
+that pinning rather than intentionally testing a client-side kwarg flip.
+
 Verdicts (also the exit code):
   0  all fast - prefix reuse is healthy; remaining prefill is new tokens only
   10 A2 slow  - server-side prefix cache is not working (llama-server side;
                 no gateway change can fix this - check server flags/logs)
   11 A2 fast, A3 slow - enable_thinking flips mutate the rendered prompt;
-                restart the gateway with THINKING_MODE=on (or off) to pin it
+                use stable mode with THINKING_MODE=on (or off) to pin it
   12 A3 fast, B slow  - early prompt content changes between turns; diff the
-                gateway's [Prefix] raw_head3 vs final_head3 lines across two
-                real turns (client edit vs gateway mutation)
+                gateway's post-graph [Prefix] graph_prompt/graph_head3 lines
+                across two real turns (client edit vs gateway mutation)
   2  request/transport error
 """
 import argparse
@@ -146,12 +149,13 @@ def main():
         sys.exit(10)
     if not oks.get("A3"):
         print("\nVERDICT [exit 11]: enable_thinking flips mutate the rendered prompt (A3 full price, "
-              "A2 reused). Restart the gateway with THINKING_MODE=on (or off) to pin it and restore KV reuse.")
+              "A2 reused). Set PROMPT_CACHE_MODE=stable and THINKING_MODE=on (or off) to pin it "
+              "and restore KV reuse.")
         sys.exit(11)
     if not oks.get("B"):
         print("\nVERDICT [exit 12]: append-only reuse broken while identical prompts reuse - early prompt "
-              "content changes between turns. Diff the gateway's [Prefix] raw_head3 vs final_head3 "
-              "lines across two real turns to split client vs gateway blame.")
+              "content changes between turns. Diff the gateway's post-graph [Prefix] graph_prompt/"
+              "graph_head3 lines across two real turns to split client vs gateway blame.")
         sys.exit(12)
     print("\nVERDICT [exit 0]: prefix reuse healthy - identical, kwarg-flip and append-only prompts all hit cache.")
     sys.exit(0)
