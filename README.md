@@ -31,3 +31,28 @@ The notebooks that use these scripts clone this repository into `/kaggle/working
    - **Base URL:** `https://<your-tunnel>.trycloudflare.com/v1`
    - **Model ID:** `qwen3.8-27b`
    - **API Key:** `not-needed`
+
+## Prompt-cache preservation
+
+The gateway defaults to `PROMPT_CACHE_MODE=legacy`, retaining tool pruning,
+compaction, system-message normalization, and dynamic thinking behavior. Provider
+support cannot be inferred from the server URL or `--jinja` flag.
+
+After confirming identical-prompt reuse (the A2 result) with a direct solver
+A/B test (`python scripts/prefix_cache_test.py --base http://127.0.0.1:8000`),
+set
+`PROMPT_CACHE_MODE=stable` in the gateway environment. In the notebook, set
+`PROMPT_CACHE_SUPPORTED = True` and choose `GATEWAY_THINKING_MODE` (`on` or
+`off`). Stable mode:
+
+- passes client message roles/content through without gateway normalization;
+- disables gateway tool pruning, compaction, and guard-text mutation;
+- pins `enable_thinking` (default `off` in stable mode) and suppresses thinking
+  retries that would change the prompt; and
+- emits post-graph `graph_prompt`/`graph_head3` fingerprints for comparison.
+
+The client must send provider-compatible, stable messages in this mode. For a
+provider that explicitly supports OpenAI-compatible `prompt_cache_key`, also set
+`PROMPT_CACHE_KEY_FORWARD=1` (notebook: `PROMPT_CACHE_KEY_SUPPORTED = True`).
+Otherwise the key is stripped as before. Use legacy mode when context management
+is needed and prefix reuse is not available.
