@@ -11,6 +11,12 @@ class CalculateWatermarkCharsTests(unittest.TestCase):
         self.assertEqual(at_32k, {"soft": 73728, "high": 92160, "low": 49152})
         self.assertEqual(at_64k, {key: value * 2 for key, value in at_32k.items()})
 
+    def test_24000_token_context_watermarks(self):
+        self.assertEqual(
+            calculate_watermark_chars(24000),
+            {"soft": 54000, "high": 67500, "low": 36000},
+        )
+
     def test_custom_char_ratio_and_watermark_ratios(self):
         limits = calculate_watermark_chars(
             10000,

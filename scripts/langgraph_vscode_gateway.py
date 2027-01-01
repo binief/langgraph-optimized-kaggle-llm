@@ -181,6 +181,23 @@ def _response_headers_for_client(headers: httpx.Headers) -> Dict[str, str]:
     }
 
 
+def _is_context_limit_error(status_code: int, content: bytes) -> bool:
+    """Recognize only the provider's explicit context-size rejection."""
+    if status_code not in (400, 413):
+        return False
+    try:
+        payload = json.loads(content)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    if not isinstance(payload, dict) or not isinstance(payload.get("error"), dict):
+        return False
+    error = payload["error"]
+    if error.get("type") == "exceed_context_size_error":
+        return True
+    message = str(error.get("message", ""))
+    return str(error.get("code")) == "400" and "exceeds the available context size" in message
+
+
 # ==============================================================================
 # Helpers: Token Budget, File/Error Ledger, Loop Detection, Lightweight Offload
 # ==============================================================================
@@ -387,6 +404,7 @@ class GatewayState(TypedDict):
     pruned_count: int
     precompact_started: bool
     compacted: bool
+    force_compact: bool
     has_error: bool
     is_stuck_loop: bool
     enable_thinking: bool
@@ -504,7 +522,7 @@ async def compact_context_node(state: GatewayState) -> dict:
         # Transparent mode changes content only when the hard context limit
         # requires compaction.  Pruning has already had a chance at the soft
         # threshold; do not generate a summary just to pre-warm a cache.
-        if total <= HIGH_WATERMARK_CHARS:
+        if not state.get("force_compact", False) and total <= HIGH_WATERMARK_CHARS:
             return {"payload": payload, "compacted": False, "precompact_started": False}
     elif total <= SOFT_WATERMARK_CHARS or len(msgs) <= 6:
         return {"payload": payload, "compacted": False, "precompact_started": False}
@@ -905,6 +923,7 @@ async def chat_completions(request: Request):
         "pruned_count": 0,
         "precompact_started": False,
         "compacted": False,
+        "force_compact": False,
         "has_error": False,
         "is_stuck_loop": False,
         "enable_thinking": True,
@@ -914,8 +933,10 @@ async def chat_completions(request: Request):
 
     if TRANSPARENT_MODE:
         # Transparent proxy path: LangGraph is used only for required context
-        # management.  Do not offload, rewrite model/sampling/thinking fields,
-        # validate the agent's conversation, repair responses, or retry generation.
+        # management. Do not offload, rewrite model/sampling/thinking fields,
+        # validate the agent's conversation, repair responses, or retry normal
+        # generation. The sole exception is a provider-confirmed context-limit
+        # rejection, where one forced-compaction retry is safe and necessary.
         if stream:
             METRICS["stream_requests"] += 1
         state_out = await prep_graph.ainvoke(init_state)
@@ -929,37 +950,92 @@ async def chat_completions(request: Request):
             # mutation was necessary.
             upstream_content = raw_body_bytes
         req_headers = list(upstream_headers)
-        if payload_changed and not any(key.lower() == "content-type" for key, _ in req_headers):
-            req_headers.append(("content-type", "application/json"))
         url = f"{SOLVER_BASE}/chat/completions"
+
+        def _with_json_content_type(headers: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+            result = list(headers)
+            if not any(key.lower() == "content-type" for key, _ in result):
+                result.append(("content-type", "application/json"))
+            return result
+
+        if payload_changed:
+            req_headers = _with_json_content_type(req_headers)
+
+        async def _send_transparent(content: bytes, headers: List[Tuple[str, str]]):
+            req = http_client.build_request("POST", url, content=content, headers=headers)
+            return await http_client.send(req, stream=stream)
+
+        async def _compact_for_context_limit() -> Optional[bytes]:
+            # The normal watermark heuristic can underestimate the provider's
+            # rendered token count. If the provider explicitly rejects the
+            # request for context size, force one compaction attempt rather
+            # than returning that avoidable 400 to the agent.
+            forced_state = dict(state_out)
+            forced_state["force_compact"] = True
+            compacted = await compact_context_node(forced_state)
+            if not compacted.get("compacted") or compacted["payload"] == state_out["payload"]:
+                return None
+            print("[LangGraph] Context limit rejected; forced compaction", flush=True)
+            return json.dumps(compacted["payload"], ensure_ascii=False).encode("utf-8")
+
         try:
-            req = http_client.build_request(
-                "POST", url, content=upstream_content, headers=req_headers
-            )
-            if stream:
-                upstream_resp = await http_client.send(req, stream=True)
+            upstream_resp = await _send_transparent(upstream_content, req_headers)
+
+            if stream and upstream_resp.status_code >= 400:
+                # Error responses are small and should be buffered so we can
+                # recognize a context-limit rejection before relaying them.
+                error_status = upstream_resp.status_code
+                error_headers = _response_headers_for_client(upstream_resp.headers)
+                error_content = await upstream_resp.aread()
+                await upstream_resp.aclose()
+                if not _is_context_limit_error(error_status, error_content):
+                    return Response(content=error_content, status_code=error_status, headers=error_headers)
+                compacted_content = await _compact_for_context_limit()
+                if compacted_content is None:
+                    return Response(content=error_content, status_code=error_status, headers=error_headers)
+                upstream_resp = await _send_transparent(
+                    compacted_content, _with_json_content_type(req_headers)
+                )
+            elif not stream:
+                response_status = upstream_resp.status_code
                 response_headers = _response_headers_for_client(upstream_resp.headers)
-
-                async def _transparent_stream():
-                    try:
-                        async for chunk in upstream_resp.aiter_bytes():
-                            yield chunk
-                    finally:
-                        await upstream_resp.aclose()
-
-                return StreamingResponse(
-                    _transparent_stream(),
-                    status_code=upstream_resp.status_code,
+                response_content = await upstream_resp.aread()
+                await upstream_resp.aclose()
+                if _is_context_limit_error(response_status, response_content):
+                    compacted_content = await _compact_for_context_limit()
+                    if compacted_content is not None:
+                        retry_resp = await _send_transparent(
+                            compacted_content, _with_json_content_type(req_headers)
+                        )
+                        retry_content = await retry_resp.aread()
+                        await retry_resp.aclose()
+                        return Response(
+                            content=retry_content,
+                            status_code=retry_resp.status_code,
+                            headers=_response_headers_for_client(retry_resp.headers),
+                        )
+                return Response(
+                    content=response_content,
+                    status_code=response_status,
                     headers=response_headers,
                 )
 
-            upstream_resp = await http_client.send(req, stream=False)
-            response_content = await upstream_resp.aread()
-            await upstream_resp.aclose()
-            return Response(
-                content=response_content,
+            # Successful streams, and the single retry after a streamed
+            # context-limit error, are relayed without inspecting or changing
+            # their SSE bytes.
+            response_headers = _response_headers_for_client(upstream_resp.headers)
+
+            async def _transparent_stream():
+                try:
+                    async for chunk in upstream_resp.aiter_bytes():
+                        yield chunk
+                finally:
+                    await upstream_resp.aclose()
+
+            return StreamingResponse(
+                _transparent_stream(),
                 status_code=upstream_resp.status_code,
-                headers=_response_headers_for_client(upstream_resp.headers),
+                headers=response_headers,
             )
         except httpx.RequestError as exc:
             return JSONResponse(status_code=502, content={"error": {"message": str(exc)}})

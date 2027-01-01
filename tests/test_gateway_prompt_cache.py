@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from pathlib import Path
 import sys
@@ -272,6 +273,129 @@ def test_transparent_endpoint_relays_unusual_payload_without_gateway_validation(
     assert response.body == b'{"ok":true}'
     assert captured["content"] == raw
     assert captured["headers"]["x-agent-value"] == "preserved"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_transparent_context_limit_forces_compaction_and_retries_once(monkeypatch, stream):
+    monkeypatch.setattr(gateway, "TRANSPARENT_MODE", True)
+    monkeypatch.setattr(gateway, "PROMPT_CACHE_PRESERVE", False)
+    monkeypatch.setattr(gateway, "PROMPT_CACHE_PREFIX_MESSAGES", 0)
+    monkeypatch.setattr(gateway, "SOFT_WATERMARK_CHARS", 100000)
+    monkeypatch.setattr(gateway, "HIGH_WATERMARK_CHARS", 100000)
+    monkeypatch.setattr(gateway, "LOW_WATERMARK_CHARS", 1)
+
+    async def fake_summary(messages):
+        return "forced summary"
+
+    monkeypatch.setattr(gateway, "summarize_with_compactor", fake_summary)
+    body = {
+        "messages": [
+            {"role": "system", "content": "stable system"},
+            {"role": "user", "content": "old question"},
+            {"role": "assistant", "content": "old answer"},
+            {"role": "tool", "content": "old tool output"},
+            {"role": "user", "content": "latest question"},
+        ],
+        "metadata": {"agent": "value"},
+        "chat_template_kwargs": {"enable_thinking": False},
+        "stream": stream,
+    }
+    raw = json.dumps(body, separators=(",", ":")).encode()
+    calls = []
+    context_error = {
+        "error": {
+            "code": 400,
+            "message": "request (25461 tokens) exceeds the available context size (24064 tokens)",
+            "type": "exceed_context_size_error",
+            "n_prompt_tokens": 25461,
+            "n_ctx": 24064,
+        }
+    }
+
+    async def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(400, json=context_error)
+        if stream:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b"data: [DONE]\n\n",
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    async def run_request():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(gateway, "http_client", client)
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(raw)).encode()),
+                (b"x-agent-value", b"preserved"),
+            ],
+            "client": ("127.0.0.1", 1234),
+            "server": ("127.0.0.1", 8085),
+        }
+        sent = False
+
+        async def receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": raw, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        try:
+            response = await gateway.chat_completions(gateway.Request(scope, receive))
+            if stream:
+                chunks = []
+                async for chunk in response.body_iterator:
+                    chunks.append(chunk)
+                response_body = b"".join(chunks)
+            else:
+                response_body = response.body
+            return response, response_body
+        finally:
+            await client.aclose()
+
+    response, response_body = asyncio.run(run_request())
+
+    assert response.status_code == 200
+    assert len(calls) == 2
+    assert calls[0].content == raw
+    assert calls[0].headers["x-agent-value"] == "preserved"
+    assert calls[1].headers["x-agent-value"] == "preserved"
+    forwarded = json.loads(calls[1].content)
+    assert forwarded["messages"][0] == body["messages"][0]
+    assert forwarded["messages"][1]["role"] == "user"
+    assert "forced summary" in forwarded["messages"][1]["content"]
+    assert forwarded["messages"][-1] == body["messages"][-1]
+    assert forwarded["metadata"] == body["metadata"]
+    assert forwarded["chat_template_kwargs"] == body["chat_template_kwargs"]
+    assert forwarded["stream"] is stream
+    if stream:
+        assert response_body == b"data: [DONE]\n\n"
+
+
+def test_context_limit_error_detection_is_narrow():
+    context_error = json.dumps({
+        "error": {"code": 400, "type": "exceed_context_size_error"}
+    }).encode()
+    other_error = json.dumps({
+        "error": {"code": 400, "type": "invalid_request_error"}
+    }).encode()
+
+    assert gateway._is_context_limit_error(400, context_error)
+    assert not gateway._is_context_limit_error(500, context_error)
+    assert not gateway._is_context_limit_error(400, other_error)
 
 
 def test_request_header_forwarding_preserves_end_to_end_headers(monkeypatch):
