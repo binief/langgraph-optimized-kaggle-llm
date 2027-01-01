@@ -52,8 +52,15 @@ LangGraph performs context management only when required:
   that system block).
 
 The transparent path does not offload requests, rewrite model/sampling/thinking
-fields, inject guard text, repair responses, or retry generation. Post-graph
-`graph_prompt` and `graph_head3` fingerprints are available for diagnostics.
+fields, inject guard text, repair responses, or retry normal generation. If the
+solver explicitly returns `exceed_context_size_error`, the gateway makes one
+forced-compaction retry with the same agent fields and headers; other errors are
+relayed without a retry. Post-graph `graph_prompt` and `graph_head3` fingerprints
+are available for diagnostics.
+
+Keep `SOLVER_CTX` synchronized with the solver's `-c` setting and restart the
+gateway after changing it. Explicit `*_WATERMARK_CHARS` environment overrides
+take precedence over the derived values.
 
 No `PROMPT_CACHE_MODE`, `THINKING_MODE`, or `PROMPT_CACHE_KEY_FORWARD` setting is
 required for transparent forwarding. `stable` and `legacy` remain compatibility
